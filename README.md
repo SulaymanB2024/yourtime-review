@@ -1,0 +1,33 @@
+# YourTime Review
+
+Review how you spent a day on your Mac. The app lists recorded activity in 15-minute blocks and lets you correct the project or activity, undo a correction, and record something you finished. Days can have gaps in recorded activity. Completed outcomes are entered by you and appear separately from time totals.
+
+Your activity stays on your Mac. The app reads a local SQLite ledger and runs its review helper with network access disabled.
+
+## Try it with sample data
+
+You need macOS, Python 3.11 or later, and Xcode Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/SulaymanB2024/yourtime-review.git
+cd yourtime-review
+demo_dir="$(mktemp -d)"
+demo_dir="$(cd "$demo_dir" && pwd -P)"
+python3 tools/review_fixture.py --home "$demo_dir/sample"
+python3 install_review_app.py --destination "$demo_dir/YourTime Review Demo.app" --fixture-home "$demo_dir/sample"
+open "$demo_dir/YourTime Review Demo.app"
+```
+
+Enter **2026-10-15** and click **Load day**. Select a row, save a project or activity correction, or record a result. The demo saves changes in its temporary sample ledger.
+
+## Review your own activity
+
+If you already have a Your Time activity ledger on this Mac, use the regular build:
+
+```sh
+mkdir -p ~/Applications
+python3 install_review_app.py --destination "$HOME/Applications/YourTime Review.app" --install
+open "$HOME/Applications/YourTime Review.app"
+```
+
+The app reads `~/Library/Application Support/personal-activity-ledger/activity-ledger.sqlite3`. Keep this checkout in place after building because the app runs its Python helper from here. The recorder is a separate part of Your Time. This repository contains the reviewer and synthetic demo.
