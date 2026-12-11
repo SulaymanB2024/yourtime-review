@@ -31,3 +31,9 @@ open "$HOME/Applications/YourTime Review.app"
 ```
 
 The app reads `~/Library/Application Support/personal-activity-ledger/activity-ledger.sqlite3`. Keep this checkout in place after building because the app runs its Python helper from here. The recorder is a separate part of Your Time. This repository contains the reviewer and synthetic demo.
+
+## Correction safeguards · December 11, 2026
+
+If a verified site, project match or activity changes after you load a block, the app asks you to reload before saving or undoing a correction. Choose **Load day**, check the updated block and try again. A block stays editable when a later block simply gains more recorded time.
+
+The helper now groups observations by block in one pass. Run `python3 -m pytest -q` with pytest installed to check synthetic corrections, overlapping samples, gaps and both daylight-saving transitions.

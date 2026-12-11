@@ -15,43 +15,65 @@ from life_categories import support_intervals
 
 def cells(report: dict) -> list[dict]:
     """Closed 15-minute review cells; count only exact active collector support."""
-    lower = datetime.fromisoformat(report["start_utc"])
-    upper = datetime.combine(date.fromisoformat(report["day_local"]) + timedelta(days=1),
-                             time.min, ZONE).astimezone(timezone.utc)
-    cutoff = datetime.fromisoformat(report["analyzed_through_utc"])
-    attributed = for_report(report)["intervals"]
+    start = datetime.fromisoformat(report["start_utc"])
+    midnight = datetime.combine(date.fromisoformat(report["day_local"]) + timedelta(days=1),
+                                time.min, ZONE).astimezone(timezone.utc)
+    cutoff = min(midnight, datetime.fromisoformat(report["analyzed_through_utc"]))
+    step = timedelta(minutes=15)
+    count = (cutoff - start) // step  # Never offer an open cell for confirmation.
+
+    def slices(at, until):
+        """Visit only closed cells touched by this half-open interval."""
+        index = max(0, (at - start) // step)
+        while index < count:
+            lower = start + index * step
+            if lower >= until:
+                break
+            yield index, max(at, lower), min(until, lower + step)
+            index += 1
+
+    # Normalize each segment once. Keep private evidence inside the hash input.
+    support = [[] for _ in range(count)]
+    seconds = [0.0] * count
+    for segment in report["mac"]["segments"]:
+        if segment["state"] not in ("active", "unattributed"):
+            continue
+        for at, until, weight in support_intervals(segment):
+            for index, a, b in slices(at, until):
+                support[index].append((a.isoformat(), b.isoformat(), weight, segment["state"],
+                                       segment.get("app"), segment.get("window"),
+                                       segment.get("verified_site_host"), segment.get("evidence")))
+                seconds[index] += (b - a).total_seconds() * weight
+
+    attributed = [[] for _ in range(count)]
+    for row in for_report(report)["intervals"]:
+        at, until = (datetime.fromisoformat(row[key]) for key in ("start_utc", "end_utc"))
+        # A project or activity can change even when the window title stays put.
+        # Exclude time outside this cell, including a merged interval's day total.
+        context = {key: value for key, value in row.items()
+                   if key not in {"start_utc", "end_utc", "sampled_seconds"}}
+        for index, a, b in slices(at, until):
+            attributed[index].append({**context, "start_utc": a.isoformat(), "end_utc": b.isoformat()})
+
     result = []
-    while lower < upper:
-        end = min(upper, lower + timedelta(minutes=15))
-        if end > cutoff:
-            break  # A confirmation must never claim future samples.
-        supported = []
-        for segment in report["mac"]["segments"]:
-            if segment["state"] not in ("active", "unattributed"):
-                continue
-            for start, stop, weight in support_intervals(segment):
-                start, stop = max(lower, start), min(end, stop)
-                if stop > start:
-                    supported.append([start.isoformat(), stop.isoformat(),
-                                      segment.get("app"), segment.get("window"), weight])
-        if supported:
-            start_string, end_string = lower.isoformat(), end.isoformat()
-            identity = hashlib.sha256((start_string + end_string).encode()).hexdigest()[:24]
-            fingerprint = hashlib.sha256(json.dumps(supported, sort_keys=True).encode()).hexdigest()
-            present = [row for row in attributed if datetime.fromisoformat(row["start_utc"]) < end
-                       and datetime.fromisoformat(row["end_utc"]) > lower]
-            projects = list(dict.fromkeys(row.get("project") or "Unassigned" for row in present))
-            activities = list(dict.fromkeys(row["activity"] for row in present))
-            apps = list(dict.fromkeys(app for row in present for app in row.get("apps", [])))
-            result.append({"id": identity, "start_utc": start_string, "end_utc": end_string,
-                           "source_revision": fingerprint,
-                           "time": lower.astimezone(ZONE).strftime("%I:%M %p").lstrip("0") + " – " +
-                           end.astimezone(ZONE).strftime("%I:%M %p").lstrip("0"),
-                           "observed_seconds": round(sum((datetime.fromisoformat(row[1]) -
-                                                          datetime.fromisoformat(row[0])).total_seconds() * row[4]
-                                                         for row in supported), 3),
-                           "projects": projects, "activities": activities, "apps": apps})
-        lower = end
+    for index, supported in enumerate(support):
+        if not supported:
+            continue
+        lower = start + index * step
+        end = lower + step
+        start_string, end_string = lower.isoformat(), end.isoformat()
+        identity = hashlib.sha256((start_string + end_string).encode()).hexdigest()[:24]
+        present = attributed[index]
+        fingerprint = hashlib.sha256(json.dumps([supported, present], sort_keys=True).encode()).hexdigest()
+        projects = list(dict.fromkeys(row.get("project") or "Unassigned" for row in present))
+        activities = list(dict.fromkeys(row["activity"] for row in present))
+        apps = list(dict.fromkeys(app for row in present for app in row.get("apps", [])))
+        result.append({"id": identity, "start_utc": start_string, "end_utc": end_string,
+                       "source_revision": fingerprint,
+                       "time": lower.astimezone(ZONE).strftime("%I:%M %p").lstrip("0") + " – " +
+                       end.astimezone(ZONE).strftime("%I:%M %p").lstrip("0"),
+                       "observed_seconds": round(seconds[index], 3),
+                       "projects": projects, "activities": activities, "apps": apps})
     return result
 
 

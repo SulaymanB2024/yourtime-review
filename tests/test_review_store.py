@@ -12,14 +12,15 @@ import secure_store
 def state(tmp_path, monkeypatch):
     monkeypatch.setattr(secure_store, "STATE_DIR", tmp_path)
     monkeypatch.setattr(secure_store, "DB_PATH", tmp_path / "review.sqlite3")
-    monkeypatch.setattr(activity_attribution, "PREFERENCES", tmp_path / "preferences.json")
+    # These readers bind paths at import time. Never consult a real home in tests.
+    monkeypatch.setattr(activity_attribution, "read_preferences", lambda: {})
+    monkeypatch.setattr(activity_attribution, "read_anchors", lambda *args, **kwargs: [])
+    monkeypatch.setattr(activity_attribution, "discover_projects", lambda: [])
     monkeypatch.setattr(activity_attribution, "DB_PATH", secure_store.DB_PATH)
-    activity_attribution.discover_projects.cache_clear()
     with secure_store.connect():
         pass
     review_store.save_project("Review fixture", ["review-fixture"], "fixture")
     yield date(2026, 10, 15)
-    activity_attribution.discover_projects.cache_clear()
 
 
 def test_correction_preserves_other_field_and_detects_conflicting_writes(state):
@@ -86,7 +87,6 @@ def report():
 def test_api_reviews_exact_support_and_rejects_stale_sources(state, monkeypatch):
     source = report()
     monkeypatch.setattr(review_api, "analyze", lambda day: source)
-    monkeypatch.setattr(activity_attribution, "read_anchors", lambda *args, **kwargs: [])
     loaded = review_api.handle({"action": "load", "day": state.isoformat()})
     cell, = loaded["cells"]
     assert cell["observed_seconds"] == 120
@@ -107,3 +107,116 @@ def test_api_rejects_future_days_and_unknown_actions(state):
         review_api.handle({"action": "load", "day": "2099-10-15"})
     with pytest.raises(ValueError, match="Unknown"):
         review_api.handle({"action": "shell", "day": state.isoformat()})
+
+
+def cell_request(loaded, action="correct"):
+    cell = loaded["cells"][0]
+    return {"action": action, "day": loaded["day"], "cell_id": cell["id"],
+            "source_revision": cell["source_revision"], "revision": loaded["revision"],
+            "activity_kind": "writing"}
+
+
+@pytest.mark.parametrize("action", ["correct", "clear"])
+def test_rejects_changed_verified_host_even_with_same_display_labels(state, monkeypatch, action):
+    source = report()
+    segment = source["mac"]["segments"][0]
+    segment.update(app="Browser", window="Overview", verified_site_host="first.example")
+    monkeypatch.setattr(review_api, "analyze", lambda day: source)
+    loaded = review_api.load(state)
+    if action == "clear":
+        loaded = review_api.handle(cell_request(loaded))
+    previous = review_store.active_overrides(state)
+    segment["verified_site_host"] = "second.example"
+    with pytest.raises(ValueError, match="context changed"):
+        review_api.handle(cell_request(loaded, action))
+    assert review_store.active_overrides(state) == previous
+    refreshed = review_api.load(state)
+    assert "second.example" not in str(refreshed)
+    review_api.handle(cell_request(refreshed, action))
+    assert bool(review_store.active_overrides(state)) == (action == "correct")
+
+
+def test_rejects_changed_attribution_without_changed_window(state, monkeypatch):
+    source = report()
+    monkeypatch.setattr(review_api, "analyze", lambda day: source)
+    loaded = review_api.load(state)
+    assert loaded["cells"][0]["projects"] == ["Review fixture"]
+    review_store.save_project("Another project", ["review-fixture"], "another")
+    assert review_api.load(state)["cells"][0]["projects"] == ["Unassigned"]
+    with pytest.raises(ValueError, match="context changed"):
+        review_api.handle(cell_request(loaded))
+    assert review_store.active_overrides(state) == []
+
+
+def test_extended_next_cell_does_not_invalidate_previous_cell(state, monkeypatch):
+    source = report()
+    source["analyzed_through_utc"] = "2026-10-15T14:30:00+00:00"
+    segment = source["mac"]["segments"][0]
+    segment["end_utc"] = "2026-10-15T14:30:00+00:00"
+    run = segment["support_runs"][0]
+    run["start_utc"] = "2026-10-15T14:14:00+00:00"
+    run["end_utc"] = "2026-10-15T14:16:00+00:00"
+    monkeypatch.setattr(review_api, "analyze", lambda day: source)
+    loaded = review_api.load(state)
+    run["end_utc"] = "2026-10-15T14:17:00+00:00"
+    saved = review_api.handle(cell_request(loaded))
+    assert [cell["observed_seconds"] for cell in saved["cells"]] == [60, 120]
+    assert saved["cells"][0]["activities"] == ["Writing context"]
+    assert "Writing context" not in saved["cells"][1]["activities"]
+
+
+@pytest.mark.parametrize(("day", "start", "end", "expected"), [
+    ("2026-03-08", "2026-03-08T06:00:00+00:00", "2026-03-09T05:00:00+00:00", 92),
+    ("2026-11-01", "2026-11-01T05:00:00+00:00", "2026-11-02T06:00:00+00:00", 100),
+])
+def test_dst_days_have_distinct_closed_cells(state, day, start, end, expected):
+    source = {"day_local": day, "start_utc": start, "analyzed_through_utc": end,
+              "mac": {"segments": [{"state": "unattributed", "app": "Editor",
+                                    "start_utc": start, "end_utc": end,
+                                    "support_runs": [{"start_utc": start, "end_utc": end}]}]}}
+    rows = review_api.cells(source)
+    assert len(rows) == len({row["id"] for row in rows}) == expected
+    assert all(row["observed_seconds"] == 900 for row in rows)
+    assert rows[0]["start_utc"] == start and rows[-1]["end_utc"] == end
+
+
+def test_cell_support_is_normalized_once_and_open_cell_excluded(state, monkeypatch):
+    source = report()
+    segment = source["mac"]["segments"][0]
+    segment["end_utc"] = source["analyzed_through_utc"]
+    segment["support_runs"] = [
+        {"start_utc": "2026-10-15T14:01:00+00:00", "end_utc": "2026-10-15T14:03:00+00:00", "weight": .5},
+        {"start_utc": "2026-10-15T14:02:00+00:00", "end_utc": "2026-10-15T14:03:00+00:00"},
+        {"start_utc": "2026-10-15T14:14:00+00:00", "end_utc": "2026-10-15T14:22:00+00:00"},
+    ]
+    calls = []
+    normalize = review_api.support_intervals
+
+    def count_calls(row):
+        calls.append(row)
+        return normalize(row)
+
+    monkeypatch.setattr(review_api, "support_intervals", count_calls)
+    cell, = review_api.cells(source)
+    assert cell["observed_seconds"] == 150
+    assert cell["end_utc"] == "2026-10-15T14:15:00+00:00"
+    source["analyzed_through_utc"] = "2026-10-15T14:45:00+00:00"
+    calls.clear()
+    assert [row["observed_seconds"] for row in review_api.cells(source)] == [150, 420]
+    assert calls == [segment]
+
+
+def test_late_aligned_evidence_invalidates_stale_activity_edit(state, monkeypatch):
+    source = report()
+    monkeypatch.setattr(review_api, "analyze", lambda day: source)
+    loaded = review_api.load(state)
+    anchor = {"id": "late", "timestamp_utc": "2026-10-15T14:02:00+00:00",
+              "app": "Editor", "window": source["mac"]["segments"][0]["window"],
+              "text": "Current task: research paper"}
+    monkeypatch.setattr(activity_attribution, "read_anchors", lambda *args: [anchor])
+    refreshed = review_api.load(state)
+    assert "Research context" in refreshed["cells"][0]["activities"]
+    assert anchor["text"] not in str(refreshed)
+    with pytest.raises(ValueError, match="context changed"):
+        review_api.handle(cell_request(loaded))
+    assert review_store.active_overrides(state) == []
