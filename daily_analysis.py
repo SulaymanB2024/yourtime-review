@@ -48,7 +48,7 @@ def clip_interval(start: datetime, end: datetime, lower: datetime, upper: dateti
     return clipped if clipped[0] < clipped[1] else None
 
 
-def observed_mac_runs(rows: list[dict], start: datetime, end: datetime) -> list[dict]:
+def _mac_spans(rows: list[dict], start: datetime, end: datetime):
     """Return exact disjoint support; polling gaps never become observed time."""
     samples = []
     for row in sorted(rows, key=lambda item: item["timestamp_utc"]):
@@ -73,7 +73,6 @@ def observed_mac_runs(rows: list[dict], start: datetime, end: datetime) -> list[
         if at < until:
             trimmed.append((at, until, row))
 
-    runs = []
     for at, until, row in trimmed:
         state = {"mac_window_sample": "active", "mac_idle": "idle", "mac_locked": "locked",
                  "mac_window_legacy": "active", "mac_idle_legacy": "idle"}[row["source"]]
@@ -85,49 +84,53 @@ def observed_mac_runs(rows: list[dict], start: datetime, end: datetime) -> list[
         app = data.get("app") if state in {"active", "unattributed"} else None
         title = data.get("title") if state == "active" else None
         host = data.get("site_host") if state in {"active", "unattributed"} else None
+        verified = host if host and data.get("site_host_identity") == "current_title_matches_reader" else None
+        yield at, until, (state, evidence, app, title, host, verified)
+
+
+def observed_mac_runs(rows: list[dict], start: datetime, end: datetime) -> list[dict]:
+    """Build stable evidence IDs only when the caller needs raw observations."""
+    runs = []
+    for at, until, (state, evidence, app, title, host, verified) in _mac_spans(rows, start, end):
         body = {"start_utc": at.isoformat(), "end_utc": until.isoformat(),
                 "state": state, "app": app, "window": title, "site_host": host,
                 "context_key": host, "sampled_seconds": seconds_between(at, until),
                 "evidence": evidence}
-        if host and data.get("site_host_identity") == "current_title_matches_reader":
-            body["verified_site_host"] = host
+        if verified:
+            body["verified_site_host"] = verified
         body["id"] = "sample-" + hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         runs.append(body)
     return runs
 
 
 def mac_segments(rows: list[dict], start: datetime, end: datetime) -> tuple[list[dict], list[dict]]:
-    runs = observed_mac_runs(rows, start, end)
-    segments = []
-    for run in runs:
-        at, until = datetime.fromisoformat(run["start_utc"]), datetime.fromisoformat(run["end_utc"])
-        if (segments and all(segments[-1].get(key) == run.get(key)
-                             for key in ("state", "evidence", "app", "window", "site_host", "verified_site_host"))
-                and at - datetime.fromisoformat(segments[-1]["end_utc"]) <= MAC_SAMPLE_GAP):
-            item = segments[-1]
-            item["end_utc"] = until.isoformat()
-            item["sample_count"] += 1
-            item["sampled_seconds"] += run["sampled_seconds"]
-            if item["support_runs"][-1]["end_utc"] == run["start_utc"]:
-                item["support_runs"][-1]["end_utc"] = run["end_utc"]
-            else:
-                item["support_runs"].append({key: run[key] for key in ("start_utc", "end_utc")})
-        else:
-            segments.append({key: run[key] for key in ("start_utc", "end_utc", "state", "app",
-                                                     "window", "site_host", "sampled_seconds", "evidence")})
-            segments[-1]["sample_count"] = 1
-            if run.get("verified_site_host"):
-                segments[-1]["verified_site_host"] = run["verified_site_host"]
-            segments[-1]["support_runs"] = [{key: run[key] for key in ("start_utc", "end_utc")}]
-
-    gaps = []
-    cursor = start
-    for run in runs:
-        at, until = datetime.fromisoformat(run["start_utc"]), datetime.fromisoformat(run["end_utc"])
+    segments, gaps = [], []
+    cursor, previous = start, None
+    for at, until, context in _mac_spans(rows, start, end):
         if seconds_between(cursor, at) >= 60:
             gaps.append({"start_utc": cursor.isoformat(), "end_utc": at.isoformat(),
                          "seconds": seconds_between(cursor, at)})
-        cursor = max(cursor, until)
+        stamp = until.isoformat()
+        if previous == context and at - cursor <= MAC_SAMPLE_GAP:
+            item = segments[-1]
+            item["end_utc"] = stamp
+            item["sample_count"] += 1
+            item["sampled_seconds"] += seconds_between(at, until)
+            if cursor == at:
+                item["support_runs"][-1]["end_utc"] = stamp
+            else:
+                item["support_runs"].append({"start_utc": at.isoformat(), "end_utc": stamp})
+        else:
+            state, evidence, app, title, host, verified = context
+            lower = at.isoformat()
+            item = {"start_utc": lower, "end_utc": stamp, "state": state, "app": app,
+                    "window": title, "site_host": host, "sampled_seconds": seconds_between(at, until),
+                    "evidence": evidence, "sample_count": 1,
+                    "support_runs": [{"start_utc": lower, "end_utc": stamp}]}
+            if verified:
+                item["verified_site_host"] = verified
+            segments.append(item)
+        cursor, previous = until, context
     if seconds_between(cursor, end) >= 60:
         gaps.append({"start_utc": cursor.isoformat(), "end_utc": end.isoformat(),
                      "seconds": seconds_between(cursor, end)})
@@ -264,7 +267,7 @@ def phone_source_quality() -> dict:
         "source_behind_ledger_minutes", "interpretation")}
 
 
-def analyze(day: date, *, now: datetime | None = None, rows: list[dict] | None = None) -> dict:
+def _bounds(day: date, now: datetime | None):
     start = datetime.combine(day, time.min, tzinfo=ZONE).astimezone(timezone.utc)
     day_end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=ZONE).astimezone(timezone.utc)
     now = now or datetime.now(timezone.utc)
@@ -274,6 +277,36 @@ def analyze(day: date, *, now: datetime | None = None, rows: list[dict] | None =
     end = min(day_end, now)
     if end <= start:
         raise ValueError("Cannot analyze a future day")
+    return start, end, day_end, now
+
+
+def review_day(day: date, *, now: datetime | None = None, rows: list[dict] | None = None) -> dict:
+    """Read only the Mac evidence used by the review. OCR anchors are joined separately."""
+    start, end, _, _ = _bounds(day, now)
+    if rows is None:
+        from secure_store import read_only
+        with read_only(DB_PATH) as db:
+            rows = [
+                {"timestamp_utc": at, "source": source, "duration_seconds": duration,
+                 "data": json.loads(payload) if payload is not None else {}}
+                for at, source, duration, payload in db.execute("""
+                    SELECT timestamp_utc, source, duration_seconds,
+                           CASE WHEN source IN ('mac_window_sample', 'mac_window_legacy')
+                                THEN data_json END
+                    FROM events WHERE timestamp_utc >= ? AND timestamp_utc < ?
+                      AND (source IN ('mac_window_legacy', 'mac_idle_legacy')
+                           OR (timestamp_utc >= ? AND source IN ('mac_window_sample', 'mac_idle', 'mac_locked')))
+                    ORDER BY timestamp_utc
+                """, ((start - MAX_LEGACY_INTERVAL).isoformat(), end.isoformat(),
+                      (start - timedelta(seconds=30)).isoformat()))
+            ]
+    segments, _ = mac_segments(rows, start, end)
+    return {"day_local": day.isoformat(), "start_utc": start.isoformat(),
+            "analyzed_through_utc": end.isoformat(), "mac": {"segments": segments}}
+
+
+def analyze(day: date, *, now: datetime | None = None, rows: list[dict] | None = None) -> dict:
+    start, end, day_end, now = _bounds(day, now)
     rows = load_rows(start, end) if rows is None else rows
     segments, gaps = mac_segments(rows, start, end)
     mac_totals = Counter()

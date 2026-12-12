@@ -9,7 +9,8 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import review_store
 from activity_attribution import ACTIVITIES, effective_preferences, for_report
-from daily_analysis import ZONE, analyze
+from daily_analysis import ZONE
+from daily_analysis import review_day as analyze
 from life_categories import support_intervals
 
 
@@ -91,10 +92,13 @@ def load(day: date, report: dict | None = None) -> dict:
 
 def handle(request: dict) -> dict:
     if not isinstance(request, dict) or not isinstance(request.get("day"), str):
-        raise ValueError("Choose a date")
-    day = date.fromisoformat(request["day"])
+        raise review_store.ReviewInputError("Choose a date")
+    try:
+        day = date.fromisoformat(request["day"])
+    except ValueError:
+        raise review_store.ReviewInputError("Choose a date in YYYY-MM-DD format") from None
     if day > datetime.now(ZONE).date() or day < date(2020, 1, 1):
-        raise ValueError("Choose a recorded day")
+        raise review_store.ReviewInputError("Choose a recorded day")
     action = request.get("action")
     if action == "load":
         return load(day)
@@ -102,14 +106,14 @@ def handle(request: dict) -> dict:
         report = analyze(day)
         row = next((row for row in cells(report) if row["id"] == request.get("cell_id")), None)
         if row is None or row["source_revision"] != request.get("source_revision"):
-            raise ValueError("Recorded context changed. Reload before saving")
+            raise review_store.ReviewInputError("Recorded context changed. Reload before saving")
         if action == "correct":
             project_mode = request.get("project_mode", "keep")
             if project_mode not in ("keep", "set", "none"):
-                raise ValueError("Choose a listed project option")
+                raise review_store.ReviewInputError("Choose a listed project option")
             project = request.get("project_id") if project_mode == "set" else None
             if project_mode == "set" and not isinstance(project, str):
-                raise ValueError("Choose a project")
+                raise review_store.ReviewInputError("Choose a project")
             review_store.set_correction(day, row["start_utc"], row["end_utc"],
                                         expected_revision=request.get("revision"),
                                         project_set=project_mode != "keep", project_id=project,
@@ -123,10 +127,10 @@ def handle(request: dict) -> dict:
     elif action == "retract":
         identity = request.get("id")
         if not isinstance(identity, str) or len(identity) > 100:
-            raise ValueError("Choose a recorded outcome")
+            raise review_store.ReviewInputError("Choose a recorded outcome")
         review_store.retract_outcome(day, identity)
     else:
-        raise ValueError("Unknown review action")
+        raise review_store.ReviewInputError("Unknown review action")
     return load(day)
 
 
@@ -134,11 +138,11 @@ def main() -> None:
     try:
         raw = sys.stdin.buffer.read(32769)
         if len(raw) > 32768:
-            raise ValueError("Review request is too large")
+            raise review_store.ReviewInputError("Review request is too large")
         result = {"ok": True, "data": handle(json.loads(raw))}
-    except ValueError as exc:
+    except review_store.ReviewInputError as exc:
         result = {"ok": False, "error": str(exc)[:220]}
-    except Exception:
+    except Exception:  # noqa: BLE001 — never propagate unexpected private error details.
         # Do not copy private paths, titles, SQL or model context into logs.
         result = {"ok": False, "error": "Local review is unavailable. Reload and try again"}
     print(json.dumps(result, ensure_ascii=False))

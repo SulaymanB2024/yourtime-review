@@ -7,18 +7,20 @@ import json
 import re
 import sqlite3
 import uuid
-from contextlib import closing
 from datetime import date, datetime, timezone
+from itertools import pairwise
 
 import secure_store
-from private_io import validate_file
+
+
+class ReviewInputError(ValueError):
+    """An intentional, content-free instruction safe to show in the review app."""
 
 
 def _rows(query: str, args: tuple = ()) -> list[tuple]:
     if not secure_store.DB_PATH.exists():
         return []
-    validate_file(secure_store.DB_PATH)
-    with closing(sqlite3.connect(f"file:{secure_store.DB_PATH}?mode=ro", uri=True, timeout=10)) as db:
+    with secure_store.read_only(secure_store.DB_PATH) as db:
         try:
             return db.execute(query, args).fetchall()
         except sqlite3.OperationalError as exc:
@@ -34,10 +36,10 @@ def saved_projects() -> list[dict]:
 
 def _text(value: object, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
-        raise ValueError(f"Enter between 1 and {limit} characters")
+        raise ReviewInputError(f"Enter between 1 and {limit} characters")
     value = value.strip()
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise ValueError("Use one line of plain text")
+        raise ReviewInputError("Use one line of plain text")
     return value
 
 
@@ -46,18 +48,18 @@ def save_project(name: str, aliases: list[str], identity: str | None = None) -> 
 
     name = _text(name, 80)
     if not isinstance(aliases, list) or len(aliases) > 12:
-        raise ValueError("Use at most 12 specific project aliases")
+        raise ReviewInputError("Use at most 12 specific project aliases")
     clean = []
     for value in aliases:
         alias = _text(value, 100)
         normalized = re.sub(r"[^a-z0-9]+", " ", alias.casefold()).strip()
         if len(normalized) < 4 or normalized in GENERIC_ALIASES:
-            raise ValueError("Use a distinctive project name or domain as the alias")
+            raise ReviewInputError("Use a distinctive project name or domain as the alias")
         if alias not in clean:
             clean.append(alias)
     identity = identity or "user-" + uuid.uuid4().hex[:20]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", identity):
-        raise ValueError("Invalid project")
+        raise ReviewInputError("Invalid project")
     with secure_store.connect() as db:
         db.execute("INSERT INTO activity_review_projects VALUES (?,?,?,?) "
                    "ON CONFLICT(id) DO UPDATE SET name=excluded.name,aliases_json=excluded.aliases_json",
@@ -95,7 +97,7 @@ def merge_overrides(legacy: list[dict], confirmed: list[dict]) -> list[dict]:
                     boundaries.update((max(start, lower), min(end, upper)))
                     overlaps.append((lower, upper, current))
             ordered = sorted(boundaries)
-            for lower, upper in zip(ordered, ordered[1:]):
+            for lower, upper in pairwise(ordered):
                 part = {**row, "start_utc": lower.isoformat(), "end_utc": upper.isoformat()}
                 for at, until, current in overlaps:
                     if at < upper and until > lower:
@@ -124,20 +126,20 @@ def set_correction(day: date, start: str, end: str, *, expected_revision: str,
 
     lower, upper = (datetime.fromisoformat(value) for value in (start, end))
     if lower.tzinfo is None or upper.tzinfo is None or not 0 < (upper - lower).total_seconds() <= 900:
-        raise ValueError("Choose one observed review interval")
+        raise ReviewInputError("Choose one observed review interval")
     if lower.astimezone(ZONE).date() != day or upper.astimezone(ZONE).date() not in (day, day.fromordinal(day.toordinal()+1)):
-        raise ValueError("Interval is outside this day")
+        raise ReviewInputError("Interval is outside this day")
     if not project_set and activity_kind is None:
-        raise ValueError("Choose a project or activity to change")
+        raise ReviewInputError("Choose a project or activity to change")
     if project_id is not None and project_id not in {p["id"] for p in effective_preferences()["projects"]}:
-        raise ValueError("Project is no longer available")
+        raise ReviewInputError("Project is no longer available")
     if activity_kind is not None and activity_kind not in ACTIVITIES:
-        raise ValueError("Choose a listed activity")
+        raise ReviewInputError("Choose a listed activity")
     identity = uuid.uuid4().hex
     with secure_store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if revision(day, db) != expected_revision:
-            raise ValueError("This day changed in another review. Reload before saving")
+            raise ReviewInputError("This day changed in another review. Reload before saving")
         # The review API uses non-overlapping 15-minute cells. A new decision
         # replaces the same cell while omitted fields retain its prior decision.
         prior = db.execute("SELECT id,start_utc,end_utc,project_set,project_id,activity_kind "
@@ -145,7 +147,7 @@ def set_correction(day: date, start: str, end: str, *, expected_revision: str,
                            "AND start_utc<? AND end_utc>?", (day.isoformat(), end, start)).fetchall()
         for old_id, old_start, old_end, old_set, old_project, old_activity in prior:
             if old_start != start or old_end != end:
-                raise ValueError("Overlapping review interval changed. Reload before saving")
+                raise ReviewInputError("Overlapping review interval changed. Reload before saving")
             if not project_set and old_set:
                 project_set, project_id = True, old_project
             if activity_kind is None:
@@ -161,7 +163,7 @@ def clear_correction(day: date, start: str, end: str, expected_revision: str) ->
     with secure_store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if revision(day, db) != expected_revision:
-            raise ValueError("This day changed in another review. Reload before saving")
+            raise ReviewInputError("This day changed in another review. Reload before saving")
         db.execute("UPDATE activity_reviews SET active=0 WHERE day_local=? AND start_utc=? "
                    "AND end_utc=? AND active=1", (day.isoformat(), start, end))
 
@@ -182,7 +184,7 @@ def record_outcome(day: date, label: str, project_id: str | None = None) -> str:
 
     label = _text(label, 180)
     if project_id is not None and project_id not in {p["id"] for p in effective_preferences()["projects"]}:
-        raise ValueError("Choose a listed project")
+        raise ReviewInputError("Choose a listed project")
     identity = uuid.uuid4().hex
     with secure_store.connect() as db:
         db.execute("INSERT INTO confirmed_outcomes VALUES (?,?,?,?,?,?)",

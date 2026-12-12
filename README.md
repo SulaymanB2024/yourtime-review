@@ -37,3 +37,9 @@ The app reads `~/Library/Application Support/personal-activity-ledger/activity-l
 If a verified site, project match or activity changes after you load a block, the app asks you to reload before saving or undoing a correction. Choose **Load day**, check the updated block and try again. A block stays editable when a later block simply gains more recorded time.
 
 The helper now groups observations by block in one pass. Run `python3 -m pytest -q` with pytest installed to check synthetic corrections, overlapping samples, gaps and both daylight-saving transitions.
+
+## Faster private loads · December 11, 2026
+
+Review reads Mac events, aligned context, project preferences and your saved decisions. A day can load without a phone sync, screenshot directory or vision index. Only observations inside each block count. An unrecognized database failure stops the review and leaves private error details out of the app.
+
+Run `python3 tools/benchmark_review.py` for a synthetic day with 12,000 observations, 1,500 aligned cues and 120 projects. The test starts fresh helper processes, checks time accounting, saves one correction and verifies undo in a disposable home. To compare a trusted earlier checkout, add `--baseline /path/to/checkout --iterations 5`. The benchmark alternates execution order and requires every field in every response to match.

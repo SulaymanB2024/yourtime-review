@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +66,32 @@ def ensure_source_revisions(connection: sqlite3.Connection) -> None:
 
 def prepare_private_dir() -> None:
     prepare_directory(STATE_DIR)
+
+
+@contextmanager
+def read_only(path: Path):
+    """Validate existing private files without changing their permissions or creating a ledger."""
+    parent = path.parent.lstat()
+    if (path.parent.resolve(strict=True) != path.parent or not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != os.getuid() or parent.st_mode & 0o077):
+        raise RuntimeError("Expected a private ledger directory")
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            if suffix:
+                continue
+            raise
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise RuntimeError("Expected a private ledger file")
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        yield db
+    finally:
+        db.close()
 
 
 @contextmanager
